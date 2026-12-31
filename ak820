@@ -1,0 +1,383 @@
+#!/usr/bin/python3
+"""Backlight control for the wired AJAZZ AK820 V1 (USB 1a2c:9605)."""
+import argparse
+import contextlib
+import fcntl
+import http.server
+import json
+import os
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CONFIG = Path(os.environ.get("AK820_CONFIG") or Path.home() / ".config/ak820/ak820.json")
+HID_ID = "HID_ID=0003:00001A2C:00009605"
+LIGHTING_CHANNEL = bytes.fromhex("0601ff0901a1018507")
+REPORT_ID = 7
+MAX_BRIGHTNESS, MAX_SPEED = 4, 5
+EFFECTS = {
+    "static": 1, "breathing": 3, "rotation": 4, "wave": 5, "flow": 6, "shimmer": 7,
+    "raindrops": 8, "echo-on-press": 9, "flash-on-press": 10, "trails": 11,
+    "ripple-on-press": 12, "bloom": 13, "running-fire": 14, "vortex": 15, "snake": 16,
+    "stars": 17, "river": 18, "diagonal": 19, "sine-wave": 20,
+}
+NAMES = {mode: name for name, mode in EFFECTS.items()}
+FACTORY = {"power": True, "mode": 5, "brightness": 4, "speed": 4}
+# look: what you chose. showing: the look now, after night dimming. sent: last write that worked.
+DEFAULTS = {
+    "look": None, "showing": None, "sent": None, "period": "day",
+    "night": {"enabled": True, "start": "22:00", "end": "07:00", "brightness": 1},
+    "lock_off": True,
+}
+SCREENSAVER = ("org.cinnamon.ScreenSaver", "/org/cinnamon/ScreenSaver", "org.cinnamon.ScreenSaver")
+
+
+class KeyboardError(Exception):
+    pass
+
+
+# Keyboard
+
+def is_valid_look(look):
+    def step(value, top):
+        return type(value) is int and 1 <= value <= top
+    return (isinstance(look, dict) and set(look) == set(FACTORY) and type(look["power"]) is bool
+            and type(look["mode"]) is int and look["mode"] in NAMES
+            and step(look["brightness"], MAX_BRIGHTNESS) and step(look["speed"], MAX_SPEED))
+
+
+def get_report(look):
+    if not is_valid_look(look):
+        raise ValueError("refusing to send an invalid look")
+    level = look["brightness"] if look["power"] else 0
+    return bytes([REPORT_ID, 0xFF, 0xFF, look["mode"] - 1, level, look["speed"] - 1, 0, 0])
+
+
+def find_keyboard():
+    for node in sorted(Path("/sys/class/hidraw").glob("hidraw*")):
+        try:
+            if (HID_ID in (node / "device/uevent").read_text()
+                    and LIGHTING_CHANNEL in (node / "device/report_descriptor").read_bytes()):
+                return f"/dev/{node.name}"
+        except OSError:
+            continue
+    raise KeyboardError("The AK820 is not plugged in.")
+
+
+def transfer(number, data):
+    """One feature-report ioctl: number 6 writes, 7 reads."""
+    path = find_keyboard()
+    request = (3 << 30) | (len(data) << 16) | (ord("H") << 8) | number
+    buffer = bytearray(data)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            fcntl.ioctl(fd, request, buffer)
+        finally:
+            os.close(fd)
+    except PermissionError:
+        raise KeyboardError(f"No permission to open {path}. Install 60-ak820.rules (see README) and replug.") from None
+    except OSError as error:
+        raise KeyboardError(f"The keyboard did not respond: {error.strerror}.") from None
+    return bytes(buffer)
+
+
+def send(look):
+    transfer(6, get_report(look))
+
+
+def get_firmware():
+    reply = transfer(7, bytes([REPORT_ID]) + bytes(7))
+    return f"{reply[1]}.{reply[2]:02x}"
+
+
+# Saved state
+
+@contextlib.contextmanager
+def open_state():
+    """Lock, load, and save on a clean exit, so the helper, page and terminal never overwrite each other."""
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    with open(CONFIG.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            before = json.loads(CONFIG.read_text())
+        except FileNotFoundError:
+            before = {}
+        except ValueError:
+            raise KeyboardError(f"{CONFIG} is damaged. Fix or delete it.") from None
+        state = {**json.loads(json.dumps(DEFAULTS)), **before}
+        yield state
+        if state != before:
+            temp = CONFIG.with_suffix(".tmp")
+            temp.write_text(json.dumps(state, indent=2) + "\n")
+            temp.replace(CONFIG)
+
+
+def get_period(night, now):
+    if not night["enabled"]:
+        return "day"
+    start, end = night["start"], night["end"]
+    inside = start <= now < end if start <= end else now >= start or now < end
+    return "night" if inside else "day"
+
+
+def get_look_for(state):
+    look = state["look"]
+    if look and state["period"] == "night":
+        return {**look, "brightness": min(look["brightness"], state["night"]["brightness"])}
+    return look
+
+
+def change(state, patch):
+    """Apply a change you made. At night a brightness change lasts until morning only."""
+    state["showing"] = {**(state["showing"] or FACTORY), **patch}
+    kept = dict(patch)
+    if state["period"] == "night" and state["look"]:
+        kept.pop("brightness", None)
+    state["look"] = {**(state["look"] or FACTORY), **kept}
+
+
+def sync(state, locked, now):
+    """Bring the keyboard to where it should be. Writes only when something differs."""
+    period = get_period(state["night"], now)
+    if period != state["period"]:
+        state["period"] = period
+        state["showing"] = get_look_for(state)
+    wanted = state["showing"]
+    if not wanted:
+        return False
+    if locked and state["lock_off"]:
+        wanted = {**wanted, "power": False}
+    if wanted == state["sent"]:
+        return False
+    send(wanted)
+    state["sent"] = wanted
+    return True
+
+
+def get_now():
+    return datetime.now().strftime("%H:%M")
+
+
+# Background helper
+
+def run_helper():
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    name, path, interface = SCREENSAVER
+    seen = {"locked": False, "problem": None}
+
+    def step():
+        problem = None
+        try:
+            with open_state() as state:
+                if sync(state, seen["locked"], get_now()):
+                    print("sent:", describe(state["sent"]), flush=True)
+        except (KeyboardError, OSError) as error:
+            problem = str(error)
+        if problem and problem != seen["problem"]:
+            print(problem, flush=True)
+        seen["problem"] = problem
+
+    def ask_locked():
+        with contextlib.suppress(GLib.Error):
+            reply = bus.call_sync(name, path, interface, "GetActive", None, GLib.VariantType("(b)"),
+                                  Gio.DBusCallFlags.NO_AUTO_START, 2000, None)
+            seen["locked"] = reply.unpack()[0]
+
+    def on_lock(_bus, _sender, _path, _interface, _signal, value):
+        seen["locked"] = value.unpack()[0]
+        step()
+
+    def on_tick():
+        ask_locked()
+        step()
+        return True
+
+    bus.signal_subscribe(name, interface, "ActiveChanged", path, None, Gio.DBusSignalFlags.NONE, on_lock)
+    on_tick()
+    GLib.timeout_add_seconds(20, on_tick)
+    GLib.MainLoop().run()
+
+
+# Web page
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(HERE), **kwargs)
+
+    def log_message(self, *_args):
+        pass
+
+    def is_local(self):
+        port = self.server.server_address[1]
+        if self.headers.get("Host") in (f"localhost:{port}", f"127.0.0.1:{port}"):
+            return True
+        self.send_error(403)
+        return False
+
+    def reply(self, value):
+        body = json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if not self.is_local():
+            return
+        if self.path != "/state":
+            super().do_GET()
+            return
+        with open_state() as state:
+            showing = state["showing"]
+        self.reply(showing)
+
+    def do_PUT(self):
+        """The page has already written this look to the keyboard; remember it."""
+        if not self.is_local():
+            return
+        try:
+            look = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 4096)))
+        except ValueError:
+            look = None
+        if self.path != "/state" or not is_valid_look(look):
+            self.send_error(400)
+            return
+        with open_state() as state:
+            old = state["showing"] or {}
+            change(state, {k: v for k, v in look.items() if old.get(k) != v})
+            state["sent"] = look
+        self.reply(look)
+
+
+def serve(port):
+    print(f"Open http://localhost:{port}", flush=True)
+    http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+
+
+# Terminal command
+
+def describe(look):
+    if not look:
+        return "nothing set yet"
+    text = f"{NAMES[look['mode']]}, brightness {look['brightness']}, speed {look['speed']}"
+    return text if look["power"] else f"off ({text})"
+
+
+def level(top):
+    def parse(text):
+        if not text.isdigit() or not 1 <= int(text) <= top:
+            raise argparse.ArgumentTypeError(f"use 1 to {top}")
+        return int(text)
+    return parse
+
+
+def clock(text):
+    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", text):
+        raise argparse.ArgumentTypeError("use a 24-hour time such as 22:00")
+    return text
+
+
+def get_parser():
+    parser = argparse.ArgumentParser(prog="ak820", description=__doc__,
+                                     epilog="Effects: " + ", ".join(EFFECTS) + ". Example: ak820 wave --brightness 2")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="command")
+    for name in EFFECTS:
+        effect = commands.add_parser(name)
+        effect.add_argument("-b", "--brightness", type=level(MAX_BRIGHTNESS), metavar="1-4")
+        effect.add_argument("-s", "--speed", type=level(MAX_SPEED), metavar="1-5")
+    commands.add_parser("on", help="turn the backlight on")
+    commands.add_parser("off", help="turn the backlight off")
+    commands.add_parser("brightness", help="set brightness, 1 to 4").add_argument("value", type=level(MAX_BRIGHTNESS))
+    commands.add_parser("speed", help="set effect speed, 1 to 5").add_argument("value", type=level(MAX_SPEED))
+    commands.add_parser("status", help="show the last look set here and the automatic settings")
+    night = commands.add_parser("night", help="night dimming: 'night 22:00 07:00 -b 1', 'night on' or 'night off'")
+    night.add_argument("start", help="start time, on or off")
+    night.add_argument("end", nargs="?", type=clock)
+    night.add_argument("-b", "--brightness", type=level(MAX_BRIGHTNESS), metavar="1-4")
+    lock = commands.add_parser("lock", help="turn the light off while the screen is locked: 'lock on' or 'lock off'")
+    lock.add_argument("value", choices=["on", "off"])
+    commands.add_parser("run", help="run the background helper")
+    commands.add_parser("serve", help="serve the web page").add_argument("--port", type=int, default=8820)
+    return parser
+
+
+def get_patch(args):
+    if args.command in EFFECTS:
+        patch = {"mode": EFFECTS[args.command], "power": True, "brightness": args.brightness, "speed": args.speed}
+        return {k: v for k, v in patch.items() if v is not None}
+    return {
+        "on": lambda: {"power": True},
+        "off": lambda: {"power": False},
+        "brightness": lambda: {"brightness": args.value, "power": True},
+        "speed": lambda: {"speed": args.value},
+    }[args.command]()
+
+
+def set_night(state, args, parser):
+    night = state["night"]
+    if args.start in ("on", "off"):
+        if args.end:
+            parser.error(f"'night {args.start}' takes no end time")
+        night["enabled"] = args.start == "on"
+    else:
+        try:
+            start = clock(args.start)
+        except argparse.ArgumentTypeError as error:
+            parser.error(str(error))
+        if not args.end or args.end == start:
+            parser.error("give two different times, such as: ak820 night 22:00 07:00")
+        night.update(enabled=True, start=start, end=args.end)
+    if args.brightness:
+        night["brightness"] = args.brightness
+    if state["period"] == "night":
+        state["showing"] = get_look_for(state)
+
+
+def print_status():
+    with open_state() as state:
+        night = state["night"]
+        print("Last set here:", describe(state["showing"]))
+        print("Night dimming:", f"{night['start']} to {night['end']}, brightness {night['brightness']}"
+              if night["enabled"] else "off")
+        print("Off while locked:", "yes" if state["lock_off"] else "no")
+    print("Keyboard: connected, firmware", get_firmware())
+
+
+def main(argv=None):
+    parser = get_parser()
+    args = parser.parse_args(argv)
+    if args.command == "run":
+        run_helper()
+    elif args.command == "serve":
+        serve(args.port)
+    elif args.command == "status":
+        print_status()
+    elif args.command == "night":
+        with open_state() as state:
+            set_night(state, args, parser)
+        print("Saved. The helper applies it within 20 seconds.")
+    elif args.command == "lock":
+        with open_state() as state:
+            state["lock_off"] = args.value == "on"
+        print("Saved.")
+    else:
+        with open_state() as state:
+            change(state, get_patch(args))
+            send(state["showing"])
+            state["sent"] = state["showing"]
+            print(describe(state["showing"]))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardError as problem:
+        sys.exit(str(problem))
+    except KeyboardInterrupt:
+        pass

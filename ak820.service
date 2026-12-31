@@ -1,0 +1,10 @@
+[Unit]
+Description=AK820 automatic keyboard lighting
+
+[Service]
+ExecStart=%h/Desktop/ak820-web-driver/ak820 run
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

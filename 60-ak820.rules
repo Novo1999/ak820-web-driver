@@ -1,0 +1,3 @@
+# AJAZZ AK820 V1 (1a2c:9605): let the logged-in user open interface 1, which carries the lighting channel.
+KERNEL=="hidraw*", ATTRS{bInterfaceNumber}=="01", ENV{AK820_IF}="1"
+KERNEL=="hidraw*", ENV{AK820_IF}=="1", ATTRS{idVendor}=="1a2c", ATTRS{idProduct}=="9605", TAG+="uaccess"
